@@ -101,6 +101,9 @@ RISK_KEYWORDS = (
     "退市风险警示",
     "其他风险警示",
     "实施风险警示",
+    "立案告知书",
+    "立案通知书",
+    "无法在法定期限内披露",
     "被立案调查",
     "立案调查",
     "无法表示意见",
@@ -394,8 +397,8 @@ def _screen_items(
             try:
                 keyword = check_announcement_risk(stock["code"])
             except (OSError, ValueError):
-                logger.warning("公告排查失败：%s，按无风险处理", stock["code"])
-                keyword = None
+                logger.warning("公告排查失败：%s，暂不纳入榜单", stock["code"])
+                continue
             if keyword:
                 exclude(stock["code"], stock["name"], f"公告风险:{keyword}")
                 continue
@@ -405,6 +408,7 @@ def _screen_items(
         items.extend(
             {
                 "rank": index + 1,
+                "screen_version": 2,
                 "board": board,
                 "code": stock["code"],
                 "name": stock["name"],
@@ -526,7 +530,9 @@ def refresh_microcap(force: bool = False) -> dict:
     """触发刷新：同日快照直接复用，旧版快照先补齐新增指标，否则重新筛选。"""
     trade_date = get_last_trade_date()
     existing = get_microcap_snapshot(trade_date)
-    if existing and not force and not any(
+    if existing and not force and all(
+        item.get("screen_version") == 2 for item in existing["items"]
+    ) and not any(
         item.get("board") is not None
         and item["board"] != board_for_code(item["code"])
         for item in existing["items"]

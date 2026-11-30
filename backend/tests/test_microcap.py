@@ -203,3 +203,19 @@ def test_refresh_rebuilds_old_board_snapshot(monkeypatch):
     })
     monkeypatch.setattr(microcap, "save_microcap_snapshot", lambda *args: None)
     assert microcap.refresh_microcap()["reused"] is False
+
+
+@pytest.mark.no_db
+def test_announcement_notice_is_risk(monkeypatch):
+    monkeypatch.setattr(microcap, "_get", lambda url: '{"data":{"list":[{"title":"关于收到中国证券监督管理委员会立案告知书暨风险提示的公告"}]}}')
+    assert microcap.check_announcement_risk("688613") == "立案告知书"
+
+
+@pytest.mark.no_db
+def test_announcement_failure_excludes_candidate(monkeypatch):
+    monkeypatch.setattr(microcap, "fetch_market_stocks_with_cap", lambda: [_stock("688613", "奥精医疗", 100, "SH")])
+    monkeypatch.setattr(microcap, "get_blacklisted_codes", set)
+    def fail(code):
+        raise OSError("unavailable")
+    monkeypatch.setattr(microcap, "check_announcement_risk", fail)
+    assert microcap._screen_items()[0] == []
