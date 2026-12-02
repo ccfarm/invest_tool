@@ -35,7 +35,7 @@
 
 5. ST 风险评估（公告排查）
    - 对市值最低的候选池（默认前 100 只）逐只拉取最近 200 条公告
-     （东方财富公告接口 np-anotice-stock.eastmoney.com），只匹配标题关键词：
+     （巨潮资讯公告接口），只匹配标题关键词：
        · 退市风险警示 / 其他风险警示 / 实施风险警示
        · 被立案调查 / 立案调查
        · 无法表示意见 / 保留意见（审计意见异常）
@@ -62,6 +62,7 @@
 """
 from __future__ import annotations
 
+import html
 import json
 import logging
 import time as time_mod
@@ -90,7 +91,7 @@ logger = logging.getLogger(__name__)
 
 KLINE_URL = "https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
 CLIST_URL = "https://push2delay.eastmoney.com/api/qt/clist/get"
-ANNOUNCE_URL = "https://np-anotice-stock.eastmoney.com/api/security/ann"
+CNINFO_URL = "https://www.cninfo.com.cn/"
 THS_CONCEPT_URL = "https://basic.10jqka.com.cn/{code}/concept.html"
 CLOSE_HOUR = 15  # A 股收盘时间（Asia/Shanghai）
 MONTH_TRADING_DAYS = 20
@@ -283,24 +284,58 @@ def enrich_microcap_items(items: list[dict], trade_date: str) -> list[dict]:
     return items
 
 
+def _cninfo_post(path: str, params: dict) -> object:
+    """请求巨潮资讯；异常或无效响应由调用方按查询失败处理。"""
+    request = urllib.request.Request(
+        CNINFO_URL + path,
+        data=urllib.parse.urlencode(params).encode(),
+        headers={"User-Agent": USER_AGENT, "Referer": CNINFO_URL},
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
 def check_announcement_risk(code: str) -> str | None:
-    """拉取最近 200 条公告标题，命中风险关键词则返回关键词，否则 None。"""
-    params = {
-        "sr": "-1",
-        "page_size": 200,
-        "page_index": 1,
-        "ann_type": "A",
-        "stock_list": code,
-        "f_node": 0,
-        "s_node": 0,
-    }
-    url = f"{ANNOUNCE_URL}?{urllib.parse.urlencode(params)}"
-    data = json.loads(_get(url)) or {}
-    for ann in (data.get("data") or {}).get("list") or []:
-        title = ann.get("title") or ""
-        for kw in RISK_KEYWORDS:
-            if kw in title:
-                return kw
+    """从巨潮查询最近 200 条公告标题，失败时抛出异常。"""
+    matches = _cninfo_post("new/information/topSearch/query", {
+        "keyWord": code, "maxNum": 10,
+    })
+    if not isinstance(matches, list):
+        raise ValueError("巨潮证券查询响应无效")  # noqa: TRY004
+    orgs = [item.get("orgId") for item in matches
+            if isinstance(item, dict) and item.get("code") == code and item.get("orgId")]
+    if len(set(orgs)) != 1:
+        raise ValueError(f"无法确定巨潮证券机构编号：{code}")
+    seen = 0
+    page = 1
+    while seen < 200:
+        data = _cninfo_post("new/hisAnnouncement/query", {
+            "pageNum": page, "pageSize": 30,
+            "column": "sse" if code.startswith("6") else "szse",
+            "stock": f"{code},{orgs[0]}", "tabName": "fulltext",
+        })
+        if not isinstance(data, dict) or not isinstance(data.get("totalAnnouncement"), int):
+            raise ValueError("巨潮公告查询响应无效")  # noqa: TRY004
+        total = data["totalAnnouncement"]
+        announcements = data.get("announcements")
+        if total == 0 and not announcements and page == 1:
+            return None
+        if not isinstance(announcements, list) or not announcements:
+            raise ValueError("巨潮公告分页不完整")
+        for ann in announcements[:200 - seen]:
+            if not isinstance(ann, dict) or ann.get("secCode") != code:
+                raise ValueError("巨潮公告证券代码不匹配")
+            title = ann.get("announcementTitle")
+            if not isinstance(title, str) or not title:
+                raise ValueError("巨潮公告标题缺失")
+            title = html.unescape(title)
+            for keyword in RISK_KEYWORDS:
+                if keyword in title:
+                    return keyword
+        seen += len(announcements)
+        if seen >= total:
+            return None
+        page += 1
     return None
 
 

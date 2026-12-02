@@ -207,7 +207,7 @@ def test_refresh_rebuilds_old_board_snapshot(monkeypatch):
 
 @pytest.mark.no_db
 def test_announcement_notice_is_risk(monkeypatch):
-    monkeypatch.setattr(microcap, "_get", lambda url: '{"data":{"list":[{"title":"关于收到中国证券监督管理委员会立案告知书暨风险提示的公告"}]}}')
+    monkeypatch.setattr(microcap, "_cninfo_post", lambda path, params: ([{"code": "688613", "orgId": "org"}] if "topSearch" in path else {"totalAnnouncement": 1, "announcements": [{"secCode": "688613", "announcementTitle": "关于收到中国证券监督管理委员会立案告知书暨风险提示的公告"}]}))
     assert microcap.check_announcement_risk("688613") == "立案告知书"
 
 
@@ -246,3 +246,29 @@ def test_announcement_outage_does_not_overwrite_snapshot(monkeypatch):
     monkeypatch.setattr(microcap, "check_announcement_risk", fail)
     with pytest.raises(RuntimeError, match="公告接口"):
         microcap._screen_items()
+
+
+@pytest.mark.no_db
+def test_announcement_pagination_checks_later_pages(monkeypatch):
+    def query(path, params):
+        if "topSearch" in path:
+            return [{"code": "688613", "orgId": "org"}]
+        title = "立案告知书" if params["pageNum"] == 2 else "普通公告"
+        return {"totalAnnouncement": 2, "announcements": [
+            {"secCode": "688613", "announcementTitle": title}
+        ]}
+    monkeypatch.setattr(microcap, "_cninfo_post", query)
+    assert microcap.check_announcement_risk("688613") == "立案告知书"
+
+
+@pytest.mark.no_db
+def test_announcement_rejects_unrelated_results(monkeypatch):
+    def query(path, params):
+        if "topSearch" in path:
+            return [{"code": "688613", "orgId": "org"}]
+        return {"totalAnnouncement": 1, "announcements": [
+            {"secCode": "000001", "announcementTitle": "普通公告"}
+        ]}
+    monkeypatch.setattr(microcap, "_cninfo_post", query)
+    with pytest.raises(ValueError, match="证券代码"):
+        microcap.check_announcement_risk("688613")
