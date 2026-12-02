@@ -219,3 +219,30 @@ def test_announcement_failure_excludes_candidate(monkeypatch):
         raise OSError("unavailable")
     monkeypatch.setattr(microcap, "check_announcement_risk", fail)
     assert microcap._screen_items()[0] == []
+
+
+@pytest.mark.no_db
+def test_market_cap_uses_sina_rows(monkeypatch):
+    from app import valuecap
+    monkeypatch.setattr(valuecap, "fetch_market_candidates", lambda: [
+        {"code": "688613", "name": "奥精医疗", "mktcap": 2e9, "price": 12},
+        {"code": "920001", "name": "北交", "mktcap": 1e9, "price": 5},
+        {"code": "000001", "name": "平安", "mktcap": 1e9, "price": 0},
+    ])
+    rows = microcap.fetch_market_stocks_with_cap()
+    assert [row["code"] for row in rows] == ["000001", "688613"]
+    assert rows[0]["price"] is None
+    assert rows[1]["mktcap"] == 2e9
+
+
+@pytest.mark.no_db
+def test_announcement_outage_does_not_overwrite_snapshot(monkeypatch):
+    monkeypatch.setattr(microcap, "fetch_market_stocks_with_cap", lambda: [
+        _stock(f"688{i:03d}", "候选股", i + 1, "SH") for i in range(5)
+    ])
+    monkeypatch.setattr(microcap, "get_blacklisted_codes", set)
+    def fail(code):
+        raise OSError("unavailable")
+    monkeypatch.setattr(microcap, "check_announcement_risk", fail)
+    with pytest.raises(RuntimeError, match="公告接口"):
+        microcap._screen_items()

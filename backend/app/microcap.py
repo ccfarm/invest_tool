@@ -17,10 +17,9 @@
      说明今天的日 K 尚未完成，取倒数第二根 K 线的日期作为"最近完整交易日"；
      否则最后一根 K 线的日期即为最近完整交易日。
 
-2. 拉取全 A 股列表（东方财富 push2delay 行情接口，按市值排序分页）
-   - 取字段：f12（代码）、f14（名称）、f20（总市值，单位元）。
-   - fs 只选沪深：沪主板（m:0+t:6）、科创板（m:0+t:80）、
-     深主板/中小板（m:1+t:2）、创业板（m:1+t:23）——天然不含北交所。
+2. 拉取全 A 股列表（新浪行情接口，按市值排序分页）
+   - 取代码、名称、现价及总市值；新浪市值单位为万元，转换为元。
+   - 按股票代码过滤目标沪深板块，不含北交所。
    - 保留：沪市（600/601/603/605/688/689）、深市主板（000/001/002/003）、
      创业板（300/301）、科创板（688/689）——即覆盖四个目标板块。
    - 过滤：总市值缺失（"-"，多为已退市/PT 股）的直接跳过。
@@ -166,48 +165,28 @@ def get_last_trade_date(now: datetime | None = None) -> str:
 
 
 def fetch_market_stocks_with_cap() -> list[dict]:
-    """全 A 股列表（沪深，含总市值 mktcap 与现价 price，单位元；按市值升序）。"""
-    stocks: list[dict] = []
-    page = 1
-    while True:
-        params = {
-            "pn": page,
-            "pz": 100,
-            "po": 0,  # 市值升序
-            "np": 1,
-            "ut": "bd1d9ddb04089700cf9c27f6f7426281",
-            "fltt": 2,
-            "invt": 2,
-            "fid": "f20",
-            "fs": "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23",
-            "fields": "f12,f13,f14,f2,f20",
-        }
-        url = f"{CLIST_URL}?{urllib.parse.urlencode(params)}"
-        data = json.loads(_get(url)) or {}
-        diff = (data.get("data") or {}).get("diff") or []
-        for item in diff:
-            cap = item.get("f20")
-            if cap in (None, "-"):
-                continue  # 无有效市值（多为已退市/PT 股）
-            price = item.get("f2")
-            if price in (None, "-"):
-                price = None  # 停牌等无现价，补记时无法估算股本则跳过
-            code = item["f12"]
-            market = "SH" if code.startswith(("6", "9")) else "SZ"
-            stocks.append(
-                {
-                    "code": code,
-                    "name": item["f14"],
-                    "market": market,
-                    "mktcap": float(cap),
-                    "price": float(price) if price else None,
-                }
-            )
-        total = (data.get("data") or {}).get("total") or 0
-        if not diff or page * 100 >= total:
-            break
-        page += 1
-    return stocks
+    """从新浪获取沪深股票；市值由万元换算为元。"""
+    # 延迟导入以避免 valuecap 与本模块之间的循环导入。
+    from .valuecap import fetch_market_candidates
+
+    rows = fetch_market_candidates()
+    if not rows:
+        raise RuntimeError("新浪行情未返回股票，拒绝生成空快照")
+    stocks = []
+    for row in rows:
+        code, cap = row["code"], row["mktcap"]
+        if not board_for_code(code) or cap is None or cap <= 0:
+            continue
+        stocks.append({
+            "code": code,
+            "name": row["name"],
+            "market": "SH" if code.startswith("6") else "SZ",
+            "mktcap": cap,
+            "price": row["price"] if row["price"] and row["price"] > 0 else None,
+        })
+    if not stocks:
+        raise RuntimeError("新浪行情没有有效的沪深股票，拒绝生成空快照")
+    return sorted(stocks, key=lambda stock: stock["mktcap"])
 
 
 def fetch_daily_closes(code: str, datalen: int = 20) -> dict[str, float]:
@@ -389,6 +368,7 @@ def _screen_items(
             grouped[board].append(stock)
 
     items: list[dict] = []
+    announcement_failures = 0
     for board in BOARD_ORDER:
         winners: list[dict] = []
         for stock in sorted(grouped[board], key=lambda s: s["mktcap"])[:pool_size]:
@@ -398,6 +378,9 @@ def _screen_items(
                 keyword = check_announcement_risk(stock["code"])
             except (OSError, ValueError):
                 logger.warning("公告排查失败：%s，暂不纳入榜单", stock["code"])
+                announcement_failures += 1
+                if announcement_failures >= 5:
+                    raise RuntimeError("公告接口连续失败过多，保留已有快照")
                 continue
             if keyword:
                 exclude(stock["code"], stock["name"], f"公告风险:{keyword}")
